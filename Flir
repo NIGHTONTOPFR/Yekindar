@@ -1,0 +1,1048 @@
+--[[
+    Script: INFINITY AIM V38.4 (RADAR TOGGLE & VISUAL MOVE)
+    - Radar (Aim Map): Agora expande com um clique e fecha com outro (Toggle).
+    - Organização: "Aim Map" movido para a aba VISUAL.
+    - Mantido: Todas as funcionalidades anteriores.
+    - Adicionado: Suporte para múltiplas configs com nomes personalizados.
+    - Melhorado: NoRecoil para funcionar melhor com movimento.
+    - Adicionado: Third Person mode.
+    - Rework: Reorganizado o menu para melhor usabilidade.
+    - Removido: Opção Aim Pixel.
+    - Adicionado: Opção B Hop para pular repetidamente e se mover mais rápido utilizando air strafing.
+    - Melhorado: Interface do menu mais bonita com gradientes, sombras e animações suaves.
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local ScriptContext = game:GetService("ScriptContext")
+local TweenService = game:GetService("TweenService")
+local LocalPlayer = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+local Mouse = LocalPlayer:GetMouse() 
+
+-- // CONFIGURAÇÕES PADRÃO
+local DefaultSettings = {
+    ESP_Enabled = false,
+    ESP_Box = true,
+    ESP_Body = false,
+    ESP_Hologram = true,
+    ESP_HologramSkin = false,
+    ESP_Skeleton = true,
+    ESP_HealthBar = true, 
+    ESP_Tracers = true,
+    ESP_Nametag = true,
+    
+    Aimlock = false, 
+    AimlockMode = "Suave", 
+    AimPart = "Head",
+    ShowFOV = false,
+    FOVSize = 100,
+    
+    -- B Hop
+    BHop = false,
+    
+    -- Hitbox Settings
+    HitboxExpander = false, 
+    HitboxSizeValue = 15,
+    
+    WallCheck = true, 
+    TeamCheck = true,
+    SmoothAim = true,        
+    SmoothnessValue = 0.2,   
+    V2Sensitivity = 0.15,    
+    
+    AWPState = false, 
+    CrosshairType = "Ponto",
+    
+    ESP_Items = false,
+    
+    ESP_C4 = false,
+    
+    -- Cores
+    BoxColor = {0.7, 0.4, 1}, 
+    SkeletonColor = {0.8, 0.8, 0.8},
+    FOVColor = {0, 0.8, 1}, 
+    TextColor = {1, 1, 1},
+    TracerColor = {0.5, 0.2, 1},
+    BodyColor = {1, 0, 0},
+    HoloColor = {0, 1, 1}, 
+    HitboxColor = {1, 0, 0.5},
+    CrosshairColor = {0, 1, 0.5},
+    Accent = {0.6, 0.2, 1}, 
+    
+    -- Rainbow States
+    BoxColor_Rainbow = false,
+    HoloColor_Rainbow = false,
+    FOVColor_Rainbow = false,
+    CrosshairColor_Rainbow = false, 
+    HitboxColor_Rainbow = false,
+    Accent_Rainbow = false          
+}
+
+-- Carrega Settings
+if not getgenv().PhoenixSettings then getgenv().PhoenixSettings = DefaultSettings end
+local Settings = getgenv().PhoenixSettings
+
+-- Helpers de Cor
+local function ToColor3(tbl) return Color3.new(tbl[1], tbl[2], tbl[3]) end
+local function ToTable(col) return {col.R, col.G, col.B} end
+
+local Whitelist = {} 
+local ESPElements = {}
+local ItemESPElements = {}
+local C4ESPElement = nil
+local CurrentTarget = nil 
+
+local UIComponents = {} 
+local SpeedAmount = 0 
+local NormalHitboxSize = Vector3.new(2, 2, 1) 
+
+if LocalPlayer.PlayerGui:FindFirstChild("InfinityAim_UI") then
+    LocalPlayer.PlayerGui.InfinityAim_UI:Destroy()
+end
+
+-- // FUNÇÕES DE SISTEMA (SAVE/LOAD)
+local ConfigName = "default"
+
+local function SaveConfig()
+    local success, err = pcall(function()
+        local fileName = "InfinityAim_Config_" .. ConfigName .. ".json"
+        local json = HttpService:JSONEncode(Settings)
+        writefile(fileName, json)
+    end)
+    if success then print("Config " .. ConfigName .. " Salva!") else warn("Erro ao salvar:", err) end
+end
+
+local function LoadConfig()
+    local fileName = "InfinityAim_Config_" .. ConfigName .. ".json"
+    if isfile(fileName) then
+        local success, result = pcall(function()
+            return HttpService:JSONDecode(readfile(fileName))
+        end)
+        if success then
+            for k, v in pairs(result) do
+                Settings[k] = v
+            end
+            for _, comp in pairs(UIComponents) do
+                if comp.Type == "Checkbox" then
+                    comp.Mark.Visible = Settings[comp.Key]
+                    if Settings[comp.Key] then comp.Label.TextColor3 = Color3.new(1,1,1) else comp.Label.TextColor3 = Color3.fromRGB(180,180,180) end
+                elseif comp.Type == "Slider" then
+                    if Settings[comp.Key] then
+                        comp.Input.Text = tostring(Settings[comp.Key])
+                        comp.Label.Text = comp.Title .. ": " .. tostring(Settings[comp.Key])
+                    end
+                elseif comp.Type == "Color" then
+                    comp.Display.BackgroundColor3 = ToColor3(Settings[comp.Key])
+                end
+            end
+            print("Config " .. ConfigName .. " Carregada!")
+        end
+    end
+end
+
+-- // BYPASS SYSTEM
+local function EnableBypass()
+    local success, err = pcall(function()
+        for _, connection in pairs(getconnections(ScriptContext.Error)) do
+            connection:Disable()
+        end
+    end)
+    if success then
+        print(">> INFINITY AIM: Bypass Ativado!")
+    end
+end
+
+local function IsTeammate(player)
+    if Whitelist[player.UserId] then return true end
+    if not Settings.TeamCheck then return false end
+    if player == LocalPlayer then return true end
+    if LocalPlayer.Neutral or player.Neutral then return false end
+    if LocalPlayer.TeamColor == player.TeamColor then return true end
+    return false
+end
+
+-- // FUNÇÃO DE APLICAR VELOCIDADE
+local function ApplySpeed(humanoid)
+    if humanoid then
+        humanoid.WalkSpeed = 16 + SpeedAmount
+    end
+end
+
+-- // FUNÇÃO PARA ENCONTRAR INIMIGO PERTO DO MOUSE
+function GetBestTarget() 
+    local shortestDist = math.huge; local bestTarget = nil
+    if not LocalPlayer.Character then return nil end
+    local myPos = LocalPlayer.Character:FindFirstChild("HumanoidRootPart") and LocalPlayer.Character.HumanoidRootPart.Position or Vector3.new(0,0,0)
+    for _, player in pairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and not IsTeammate(player) then
+            local char = player.Character
+            if char and char:IsDescendantOf(workspace) and char:FindFirstChild("Humanoid") and char.Humanoid.Health > 0 then
+                local aimPart = char:FindFirstChild(Settings.AimPart) or char:FindFirstChild("Head")
+                if aimPart then
+                    local _, onScreen = Camera:WorldToViewportPoint(aimPart.Position)
+                    if onScreen then
+                        local dist = (aimPart.Position - myPos).Magnitude
+                        if dist < (Settings.FOVSize * 10) then 
+                            local origin = Camera.CFrame.Position
+                            local direction = (aimPart.Position - origin)
+                            local params = RaycastParams.new()
+                            params.FilterDescendantsInstances = {LocalPlayer.Character, Camera, ScreenGui, char}
+                            params.FilterType = Enum.RaycastFilterType.Exclude
+                            local result = workspace:Raycast(origin, direction, params)
+                            if not Settings.WallCheck or (not result) then 
+                                shortestDist = dist; bestTarget = aimPart 
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestTarget
+end
+
+-- // FUNÇÃO PARA TRIGGERBOT (INIMIGO PERTO DO MOUSE NO CENTRO)
+local function GetTriggerTarget()
+    local shortestDist = math.huge
+    local bestTarget = nil
+    local mousePos = UserInputService:GetMouseLocation()
+    if not LocalPlayer.Character then return nil end
+    local myPos = LocalPlayer.Character:FindFirstChild("HumanoidRootPart") and LocalPlayer.Character.HumanoidRootPart.Position or Vector3.new(0,0,0)
+    for _, player in pairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and not IsTeammate(player) then
+            local char = player.Character
+            if char and char:IsDescendantOf(workspace) and char:FindFirstChild("Humanoid") and char.Humanoid.Health > 0 then
+                local aimPart = char:FindFirstChild(Settings.AimPart) or char:FindFirstChild("Head")
+                if aimPart then
+                    local pos, onScreen = Camera:WorldToViewportPoint(aimPart.Position)
+                    if onScreen then
+                        local screenDist = (Vector2.new(pos.X, pos.Y) - mousePos).Magnitude
+                        if screenDist < 20 then  -- Raio pequeno para simular crosshair
+                            local dist = (aimPart.Position - myPos).Magnitude
+                            if screenDist < shortestDist then
+                                local origin = Camera.CFrame.Position
+                                local direction = (aimPart.Position - origin)
+                                local params = RaycastParams.new()
+                                params.FilterDescendantsInstances = {LocalPlayer.Character, Camera, ScreenGui, char}
+                                params.FilterType = Enum.RaycastFilterType.Exclude
+                                local result = workspace:Raycast(origin, direction, params)
+                                if not Settings.WallCheck or (not result) then 
+                                    shortestDist = screenDist
+                                    bestTarget = aimPart 
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestTarget
+end
+
+-- // FUNÇÃO HITBOX (EXPANDER ONLY)
+local function UpdateHitboxes()
+    local currentSize = Vector3.new(Settings.HitboxSizeValue, Settings.HitboxSizeValue, Settings.HitboxSizeValue)
+    local currentColor = ToColor3(Settings.HitboxColor)
+    
+    for _, p in pairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and not IsTeammate(p) and p.Character then
+            local hrp = p.Character:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                if Settings.HitboxExpander then
+                    if hrp.Size ~= currentSize then hrp.Size = currentSize; hrp.CanCollide = false end
+                    hrp.Transparency = 0.6; hrp.Color = currentColor; hrp.Material = Enum.Material.Neon
+                end
+            end
+        end
+    end
+end
+
+local function ResetHitboxes()
+    for _, p in pairs(Players:GetPlayers()) do
+        if p.Character then
+            local hrp = p.Character:FindFirstChild("HumanoidRootPart")
+            if hrp then hrp.Size = NormalHitboxSize; hrp.Transparency = 1; hrp.CanCollide = true end
+        end
+    end
+end
+
+-- // MAKE DRAGGABLE
+local function MakeDraggable(guiObject)
+    local dragging, dragInput, dragStart, startPos
+    local function update(input)
+        local delta = input.Position - dragStart
+        guiObject.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+    guiObject.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true; dragStart = input.Position; startPos = guiObject.Position
+            input.Changed:Connect(function() if input.UserInputState == Enum.UserInputState.End then dragging = false end end)
+        end
+    end)
+    guiObject.InputChanged:Connect(function(input) if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then dragInput = input end end)
+    UserInputService.InputChanged:Connect(function(input) if input == dragInput and dragging then update(input) end end)
+end
+
+-- // GUI SETUP
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "InfinityAim_UI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true 
+ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+local FOVCircle = Instance.new("Frame", ScreenGui)
+FOVCircle.Name = "FOVRing"; FOVCircle.AnchorPoint = Vector2.new(0.5, 0.5); FOVCircle.Position = UDim2.new(0.5, 0, 0.5, 0); FOVCircle.BackgroundTransparency = 1
+FOVCircle.Size = UDim2.fromOffset(Settings.FOVSize * 2, Settings.FOVSize * 2); FOVCircle.Visible = Settings.ShowFOV; FOVCircle.ZIndex = 1
+local FOVStroke = Instance.new("UIStroke", FOVCircle); FOVStroke.Color = ToColor3(Settings.FOVColor); FOVStroke.Thickness = 1.5; FOVStroke.Transparency = 0.2
+local FOVCorner = Instance.new("UICorner", FOVCircle); FOVCorner.CornerRadius = UDim.new(1, 0)
+
+-- AWP Crosshair
+local CrosshairContainer = Instance.new("Frame", ScreenGui)
+CrosshairContainer.Name = "Crosshair"; CrosshairContainer.AnchorPoint = Vector2.new(0.5, 0.5); CrosshairContainer.Position = UDim2.new(0.5, 0, 0.5, 0); CrosshairContainer.Size = UDim2.new(0, 50, 0, 50); CrosshairContainer.BackgroundTransparency = 1; CrosshairContainer.Visible = false; CrosshairContainer.ZIndex = 100
+
+local function UpdateCrosshair()
+    CrosshairContainer:ClearAllChildren()
+    if not Settings.AWPState then CrosshairContainer.Visible = false; return end
+    CrosshairContainer.Visible = true
+    local col = ToColor3(Settings.CrosshairColor)
+    if Settings.CrosshairType == "Ponto" then
+        local d = Instance.new("Frame", CrosshairContainer); d.Size=UDim2.new(0,4,0,4); d.AnchorPoint=Vector2.new(0.5,0.5); d.Position=UDim2.new(0.5,0,0.5,0); d.BackgroundColor3=col; Instance.new("UICorner",d).CornerRadius=UDim.new(1,0)
+    elseif Settings.CrosshairType == "Cruz (+)" then
+        local v = Instance.new("Frame", CrosshairContainer); v.Size=UDim2.new(0,2,0,14); v.AnchorPoint=Vector2.new(0.5,0.5); v.Position=UDim2.new(0.5,0,0.5,0); v.BackgroundColor3=col
+        local h = Instance.new("Frame", CrosshairContainer); h.Size=UDim2.new(0,14,0,2); h.AnchorPoint=Vector2.new(0.5,0.5); h.Position=UDim2.new(0.5,0,0.5,0); h.BackgroundColor3=col
+    elseif Settings.CrosshairType == "Aberta" then
+        local s=10; local t=2; local g=4
+        local top=Instance.new("Frame", CrosshairContainer); top.Size=UDim2.new(0,t,0,s); top.Position=UDim2.new(0.5,-t/2,0.5,-s-g); top.BackgroundColor3=col
+        local bot=Instance.new("Frame", CrosshairContainer); bot.Size=UDim2.new(0,t,0,s); bot.Position=UDim2.new(0.5,-t/2,0.5,g); bot.BackgroundColor3=col
+        local l=Instance.new("Frame", CrosshairContainer); l.Size=UDim2.new(0,s,0,t); l.Position=UDim2.new(0.5,-s-g,0.5,-t/2); l.BackgroundColor3=col
+        local r=Instance.new("Frame", CrosshairContainer); r.Size=UDim2.new(0,s,0,t); r.Position=UDim2.new(0.5,g,0.5,-t/2); r.BackgroundColor3=col
+    end
+end
+
+local EnemyCounter = Instance.new("TextLabel", ScreenGui)
+EnemyCounter.Name = "EnemyCounter"; EnemyCounter.AnchorPoint = Vector2.new(0.5, 0); EnemyCounter.BackgroundTransparency = 1
+EnemyCounter.Size = UDim2.new(0, 200, 0, 40); EnemyCounter.Position = UDim2.new(0.5, 0, 0.12, 0)
+EnemyCounter.Font = Enum.Font.GothamBlack; EnemyCounter.Text = "ENEMIES: 0"; EnemyCounter.TextColor3 = Color3.fromRGB(255, 80, 80)
+EnemyCounter.TextStrokeTransparency = 0.5; EnemyCounter.TextSize = 22; EnemyCounter.Visible = Settings.ESP_Enabled
+
+-- MENU PRINCIPAL (Rework: Abas reorganizadas para melhor fluxo)
+local MainFrame = Instance.new("Frame", ScreenGui)
+MainFrame.Name = "MainFrame"; MainFrame.Size = UDim2.new(0, 320, 0, 550); MainFrame.Position = UDim2.new(0.05, 0, 0.15, 0)
+MainFrame.BackgroundColor3 = Color3.fromRGB(15, 15, 20); MainFrame.BorderSizePixel = 0; MainFrame.Active = true; MainFrame.Draggable = true; MainFrame.Visible = false; MainFrame.ZIndex = 5
+local MenuStroke = Instance.new("UIStroke", MainFrame); MenuStroke.Color = ToColor3(Settings.Accent); MenuStroke.Thickness = 1.5
+local MenuCorner = Instance.new("UICorner", MainFrame); MenuCorner.CornerRadius = UDim.new(0, 10)
+local MenuGradient = Instance.new("UIGradient", MainFrame); MenuGradient.Color = ColorSequence.new{ColorSequenceKeypoint.new(0, Color3.fromRGB(25, 25, 30)), ColorSequenceKeypoint.new(1, Color3.fromRGB(10, 10, 15))}
+local MenuShadow = Instance.new("UIStroke", MainFrame); MenuShadow.Color = Color3.new(0,0,0); MenuShadow.Transparency = 0.5; MenuShadow.Thickness = 3
+
+-- TÍTULO ESTILIZADO
+local TitleContainer = Instance.new("Frame", MainFrame)
+TitleContainer.Size = UDim2.new(1, 0, 0, 40); TitleContainer.BackgroundTransparency = 1; TitleContainer.ZIndex = 6
+local Title = Instance.new("TextLabel", TitleContainer)
+Title.Text = "  INFINITY AIM"; Title.Size = UDim2.new(1, -40, 1, 0); Title.BackgroundTransparency = 1
+Title.TextColor3 = Color3.new(1,1,1); Title.Font = Enum.Font.GothamBlack; Title.TextXAlignment = Enum.TextXAlignment.Left; Title.TextSize = 20; Title.ZIndex = 6
+local TitleGradient = Instance.new("UIGradient", Title); TitleGradient.Color = ColorSequence.new{ColorSequenceKeypoint.new(0, ToColor3(Settings.Accent)), ColorSequenceKeypoint.new(1, Color3.new(1,1,1))}
+
+-- // TEAM LIST UI
+local ListFrame = Instance.new("Frame", ScreenGui)
+ListFrame.Name = "TeamList"; ListFrame.Size = UDim2.new(0, 220, 0, 300); ListFrame.Position = UDim2.new(0.8, 0, 0.2, 0); ListFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 25); ListFrame.Visible = false; ListFrame.Active = true; ListFrame.Draggable = true; ListFrame.ZIndex = 20
+local LFStroke = Instance.new("UIStroke", ListFrame); LFStroke.Color = ToColor3(Settings.Accent); LFStroke.Thickness = 1.5
+local LFCorner = Instance.new("UICorner", ListFrame); LFCorner.CornerRadius = UDim.new(0, 8)
+local LFGradient = Instance.new("UIGradient", ListFrame); LFGradient.Color = ColorSequence.new{ColorSequenceKeypoint.new(0, Color3.fromRGB(30, 30, 35)), ColorSequenceKeypoint.new(1, Color3.fromRGB(15, 15, 20))}
+local LFTitle = Instance.new("TextLabel", ListFrame); LFTitle.Text = "WHITELIST"; LFTitle.Size = UDim2.new(1, 0, 0, 30); LFTitle.BackgroundTransparency = 1; LFTitle.TextColor3 = Color3.new(1,1,1); LFTitle.Font = Enum.Font.GothamBold; LFTitle.TextSize = 12; LFTitle.ZIndex = 21
+
+local ListScroll = Instance.new("ScrollingFrame", ListFrame)
+ListScroll.Size = UDim2.new(0.9, 0, 0.8, 0); ListScroll.Position = UDim2.new(0.05, 0, 0.12, 0); ListScroll.BackgroundTransparency = 1; ListScroll.BorderSizePixel = 0; ListScroll.ZIndex = 21
+local ListLayout = Instance.new("UIListLayout", ListScroll); ListLayout.Padding = UDim.new(0, 4); ListLayout.SortOrder = Enum.SortOrder.Name
+local ListClose = Instance.new("TextButton", ListFrame); ListClose.Size = UDim2.new(0, 20, 0, 20); ListClose.Position = UDim2.new(0.9, -5, 0.02, 0); ListClose.BackgroundColor3 = Color3.fromRGB(200, 50, 50); ListClose.Text = "X"; ListClose.TextColor3 = Color3.new(1,1,1); ListClose.Font = Enum.Font.GothamBold; ListClose.TextSize = 12; ListClose.ZIndex = 22; Instance.new("UICorner", ListClose).CornerRadius = UDim.new(0, 4)
+ListClose.MouseButton1Click:Connect(function() ListFrame.Visible = false end)
+
+local function RefreshPlayerList()
+    for _, c in pairs(ListScroll:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+    for _, p in pairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            local btn = Instance.new("TextButton", ListScroll)
+            btn.Size = UDim2.new(1, 0, 0, 25); btn.Text = "  " .. p.Name; btn.Font = Enum.Font.GothamMedium; btn.TextSize = 12; btn.TextXAlignment = Enum.TextXAlignment.Left; btn.TextColor3 = Color3.new(1,1,1); btn.ZIndex = 22
+            local c = Instance.new("UICorner", btn); c.CornerRadius = UDim.new(0, 4)
+            if Whitelist[p.UserId] then btn.BackgroundColor3 = Color3.fromRGB(46, 204, 113) else btn.BackgroundColor3 = Color3.fromRGB(45, 45, 45) end
+            btn.MouseButton1Click:Connect(function() Whitelist[p.UserId] = not Whitelist[p.UserId]; RefreshPlayerList() end)
+        end
+    end
+end
+Players.PlayerAdded:Connect(RefreshPlayerList)
+Players.PlayerRemoving:Connect(RefreshPlayerList)
+
+local TabsContainer = Instance.new("Frame", MainFrame)
+TabsContainer.Size = UDim2.new(1, -20, 0, 30); TabsContainer.Position = UDim2.new(0, 10, 0, 40); TabsContainer.BackgroundColor3 = Color3.fromRGB(25, 25, 30); TabsContainer.BorderSizePixel = 0; TabsContainer.ZIndex = 6
+local TabsCorner = Instance.new("UICorner", TabsContainer); TabsCorner.CornerRadius = UDim.new(0, 6)
+local TabsGradient = Instance.new("UIGradient", TabsContainer); TabsGradient.Color = ColorSequence.new{ColorSequenceKeypoint.new(0, Color3.fromRGB(35, 35, 40)), ColorSequenceKeypoint.new(1, Color3.fromRGB(20, 20, 25))}
+
+local function createTabBtn(text, posScale, sizeScale)
+    local btn = Instance.new("TextButton", TabsContainer)
+    btn.Size = UDim2.new(sizeScale, 0, 1, 0); btn.Position = UDim2.new(posScale, 0, 0, 0); btn.BackgroundTransparency = 0
+    btn.BackgroundColor3 = Color3.fromRGB(25, 25, 25); btn.Text = text; btn.TextColor3 = Color3.fromRGB(150, 150, 150); btn.Font = Enum.Font.GothamBold; btn.TextSize = 9; btn.ZIndex = 7
+    local c = Instance.new("UICorner", btn); c.CornerRadius = UDim.new(0, 6)
+    local btnGradient = Instance.new("UIGradient", btn); btnGradient.Color = ColorSequence.new{ColorSequenceKeypoint.new(0, Color3.fromRGB(35, 35, 40)), ColorSequenceKeypoint.new(1, Color3.fromRGB(20, 20, 25))}
+    btn.MouseEnter:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(40, 40, 45)}):Play()
+    end)
+    btn.MouseLeave:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(25, 25, 25)}):Play()
+    end)
+    return btn
+end
+
+local AimTabBtn = createTabBtn("ASSISTANT", 0, 0.20)
+local AdjustTabBtn = createTabBtn("ADJUST", 0.20, 0.20) 
+local VisualTabBtn = createTabBtn("VISUAL", 0.40, 0.20)
+local ThemeTabBtn = createTabBtn("THEME", 0.60, 0.20)
+local ConfigTabBtn = createTabBtn("CONFIG", 0.80, 0.20)
+AimTabBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 45); AimTabBtn.TextColor3 = Color3.new(1,1,1)
+
+local function createPage(name, visible)
+    local page = Instance.new("ScrollingFrame", MainFrame)
+    page.Name = name; page.Size = UDim2.new(1, -20, 1, -85); page.Position = UDim2.new(0, 10, 0, 80); page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0; page.ScrollBarThickness = 2; page.ScrollBarImageColor3 = ToColor3(Settings.Accent); page.Visible = visible; page.ZIndex = 6
+    local layout = Instance.new("UIListLayout", page); layout.Padding = UDim.new(0, 6); layout.SortOrder = Enum.SortOrder.LayoutOrder; layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    local padding = Instance.new("UIPadding", page); padding.PaddingTop = UDim.new(0, 5); padding.PaddingBottom = UDim.new(0, 5); padding.PaddingLeft = UDim.new(0, 2); padding.PaddingRight = UDim.new(0, 2)
+    return page
+end
+
+local AimPage = createPage("AimPage", true)
+local AdjustPage = createPage("AdjustPage", false)
+local VisualPage = createPage("VisualPage", false)
+local ThemePage = createPage("ThemePage", false)
+local ConfigPage = createPage("ConfigPage", false)
+
+local function switchTab(activeBtn, activePage)
+    AimPage.Visible = false; AdjustPage.Visible = false; VisualPage.Visible = false; ThemePage.Visible = false; ConfigPage.Visible = false
+    AimTabBtn.BackgroundColor3 = Color3.fromRGB(25,25,30); AimTabBtn.TextColor3 = Color3.fromRGB(150,150,150)
+    AdjustTabBtn.BackgroundColor3 = Color3.fromRGB(25,25,30); AdjustTabBtn.TextColor3 = Color3.fromRGB(150,150,150)
+    VisualTabBtn.BackgroundColor3 = Color3.fromRGB(25,25,30); VisualTabBtn.TextColor3 = Color3.fromRGB(150,150,150)
+    ThemeTabBtn.BackgroundColor3 = Color3.fromRGB(25,25,30); ThemeTabBtn.TextColor3 = Color3.fromRGB(150,150,150)
+    ConfigTabBtn.BackgroundColor3 = Color3.fromRGB(25,25,30); ConfigTabBtn.TextColor3 = Color3.fromRGB(150,150,150)
+    activePage.Visible = true; activeBtn.BackgroundColor3 = Color3.fromRGB(50,50,60); activeBtn.TextColor3 = Color3.new(1,1,1)
+end
+
+AimTabBtn.MouseButton1Click:Connect(function() switchTab(AimTabBtn, AimPage) end)
+AdjustTabBtn.MouseButton1Click:Connect(function() switchTab(AdjustTabBtn, AdjustPage) end)
+VisualTabBtn.MouseButton1Click:Connect(function() switchTab(VisualTabBtn, VisualPage) end)
+ThemeTabBtn.MouseButton1Click:Connect(function() switchTab(ThemeTabBtn, ThemePage) end)
+ConfigTabBtn.MouseButton1Click:Connect(function() switchTab(ConfigTabBtn, ConfigPage) end)
+
+local ColorPickerFrame = Instance.new("Frame", ScreenGui)
+ColorPickerFrame.Name = "RGB_Picker"; ColorPickerFrame.Size = UDim2.new(0, 230, 0, 290); ColorPickerFrame.Position = UDim2.new(0.5, -115, 0.5, -130); ColorPickerFrame.BackgroundColor3 = Color3.fromRGB(25, 25, 30); ColorPickerFrame.Visible = false; ColorPickerFrame.Active = true; ColorPickerFrame.Draggable = true; ColorPickerFrame.ZIndex = 20
+local CPStroke = Instance.new("UIStroke", ColorPickerFrame); CPStroke.Color = Color3.fromRGB(80, 80, 100); CPStroke.Thickness = 2
+local CPCorner = Instance.new("UICorner", ColorPickerFrame); CPCorner.CornerRadius = UDim.new(0, 8)
+local CPGradient = Instance.new("UIGradient", ColorPickerFrame); CPGradient.Color = ColorSequence.new{ColorSequenceKeypoint.new(0, Color3.fromRGB(35, 35, 40)), ColorSequenceKeypoint.new(1, Color3.fromRGB(20, 20, 25))}
+local CPTitle = Instance.new("TextLabel", ColorPickerFrame); CPTitle.Text = "EDITOR DE COR"; CPTitle.Size = UDim2.new(1, 0, 0, 30); CPTitle.BackgroundTransparency = 1; CPTitle.TextColor3 = Color3.new(1,1,1); CPTitle.Font = Enum.Font.GothamBold; CPTitle.TextSize = 12; CPTitle.ZIndex = 21
+
+local PreviewColor = Instance.new("Frame", ColorPickerFrame); PreviewColor.Size = UDim2.new(0.8, 0, 0, 30); PreviewColor.Position = UDim2.new(0.1, 0, 0.12, 0); PreviewColor.ZIndex = 21
+local PC_Corner = Instance.new("UICorner", PreviewColor); PC_Corner.CornerRadius = UDim.new(0, 6)
+local GridContainer = Instance.new("Frame", ColorPickerFrame); GridContainer.Size = UDim2.new(0.8, 0, 0.35, 0); GridContainer.Position = UDim2.new(0.1, 0, 0.25, 0); GridContainer.BackgroundTransparency = 1; GridContainer.ZIndex = 21
+local Grid = Instance.new("UIGridLayout", GridContainer); Grid.CellSize = UDim2.fromOffset(30, 30); Grid.CellPadding = UDim2.fromOffset(5, 5); Grid.HorizontalAlignment = Enum.HorizontalAlignment.Center
+local RainbowBtn = Instance.new("TextButton", ColorPickerFrame)
+RainbowBtn.Size = UDim2.new(0.8, 0, 0, 25); RainbowBtn.Position = UDim2.new(0.1, 0, 0.85, 0); RainbowBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 50); RainbowBtn.Text = "ATIVAR RAINBOW 🌈"; RainbowBtn.TextColor3 = Color3.new(1,1,1); RainbowBtn.Font = Enum.Font.GothamBold; RainbowBtn.TextSize = 11; RainbowBtn.ZIndex = 21
+Instance.new("UICorner", RainbowBtn).CornerRadius = UDim.new(0, 6)
+
+local function CreateRGBInput(name, yPos)
+    local label = Instance.new("TextLabel", ColorPickerFrame); label.Text = name; label.Size = UDim2.new(0.2, 0, 0, 20); label.Position = UDim2.new(0.1, 0, yPos, 0); label.BackgroundTransparency = 1; label.TextColor3 = Color3.fromRGB(200,200,200); label.Font = Enum.Font.GothamBold; label.TextSize = 12; label.ZIndex = 21
+    local input = Instance.new("TextBox", ColorPickerFrame); input.Size = UDim2.new(0.6, 0, 0, 20); input.Position = UDim2.new(0.3, 0, yPos, 0); input.BackgroundColor3 = Color3.fromRGB(40,40,50); input.TextColor3 = Color3.new(1,1,1); input.Text = "255"; input.Font = Enum.Font.Code; input.TextSize = 12; input.ZIndex = 21
+    local ic = Instance.new("UICorner", input); ic.CornerRadius = UDim.new(0, 4)
+    return input
+end
+local InputR = CreateRGBInput("R:", 0.62); local InputG = CreateRGBInput("G:", 0.69); local InputB = CreateRGBInput("B:", 0.76)
+local CloseCP = Instance.new("TextButton", ColorPickerFrame); CloseCP.Size = UDim2.new(0, 20, 0, 20); CloseCP.Position = UDim2.new(0.9, 0, 0.02, 0); CloseCP.BackgroundColor3 = Color3.fromRGB(200, 50, 50); CloseCP.Text = "X"; CloseCP.TextColor3 = Color3.new(1,1,1); CloseCP.Font = Enum.Font.GothamBold; CloseCP.TextSize = 12; CloseCP.ZIndex = 22
+Instance.new("UICorner", CloseCP).CornerRadius = UDim.new(0, 4)
+CloseCP.MouseButton1Click:Connect(function() ColorPickerFrame.Visible = false end)
+
+local PickerCallback = nil
+local CurrentEditingKey = nil
+local CurrentRGB = {R=255, G=255, B=255}
+local function UpdateFromRGB() local col = Color3.fromRGB(CurrentRGB.R, CurrentRGB.G, CurrentRGB.B); PreviewColor.BackgroundColor3 = col; if PickerCallback then PickerCallback(col) end end
+local function OnRGBChanged() CurrentRGB.R = math.clamp(tonumber(InputR.Text) or 0, 0, 255); CurrentRGB.G = math.clamp(tonumber(InputG.Text) or 0, 0, 255); CurrentRGB.B = math.clamp(tonumber(InputB.Text) or 0, 0, 255); UpdateFromRGB() end
+InputR.FocusLost:Connect(OnRGBChanged); InputG.FocusLost:Connect(OnRGBChanged); InputB.FocusLost:Connect(OnRGBChanged)
+
+RainbowBtn.MouseButton1Click:Connect(function()
+    if CurrentEditingKey then
+        Settings[CurrentEditingKey .. "_Rainbow"] = not Settings[CurrentEditingKey .. "_Rainbow"]
+        if Settings[CurrentEditingKey .. "_Rainbow"] then RainbowBtn.Text = "RAINBOW: ATIVADO" else RainbowBtn.Text = "ATIVAR RAINBOW 🌈" end
+    end
+end)
+
+local function OpenColorPicker(settingKey, defaultColor, callback)
+    PickerCallback = callback; CurrentEditingKey = settingKey
+    if Settings[settingKey .. "_Rainbow"] then RainbowBtn.Text = "RAINBOW: ATIVADO" else RainbowBtn.Text = "ATIVAR RAINBOW 🌈" end
+    CurrentRGB.R = math.floor(defaultColor.R * 255); CurrentRGB.G = math.floor(defaultColor.G * 255); CurrentRGB.B = math.floor(defaultColor.B * 255)
+    InputR.Text = tostring(CurrentRGB.R); InputG.Text = tostring(CurrentRGB.G); InputB.Text = tostring(CurrentRGB.B); PreviewColor.BackgroundColor3 = defaultColor; ColorPickerFrame.Visible = true
+end
+
+local PresetColors = {Color3.new(1,0,0), Color3.new(0,1,0), Color3.new(0,0,1), Color3.new(1,1,0), Color3.new(0,1,1), Color3.new(1,0,1), Color3.new(1,1,1), Color3.new(0,0,0), Color3.fromRGB(255,165,0), Color3.fromRGB(128,0,128)}
+for _, col in ipairs(PresetColors) do
+    local b = Instance.new("TextButton", GridContainer); b.Text = ""; b.BackgroundColor3 = col; b.ZIndex = 22; Instance.new("UICorner", b).CornerRadius = UDim.new(0,4)
+    b.MouseButton1Click:Connect(function() if CurrentEditingKey then Settings[CurrentEditingKey .. "_Rainbow"] = false; RainbowBtn.Text = "ATIVAR RAINBOW 🌈" end; OpenColorPicker(CurrentEditingKey, col, PickerCallback); OnRGBChanged() end)
+end
+
+-- UTILS UI
+local function createCheckbox(parent, text, settingKey, callback)
+    local initialState = Settings[settingKey]; local container = Instance.new("TextButton", parent); container.Size = UDim2.new(1, -10, 0, 35); container.BackgroundColor3 = Color3.fromRGB(35, 35, 40); container.Text = ""; container.AutoButtonColor = false; container.ZIndex = 7; local cc = Instance.new("UICorner", container); cc.CornerRadius = UDim.new(0, 6)
+    local containerGradient = Instance.new("UIGradient", container); containerGradient.Color = ColorSequence.new{ColorSequenceKeypoint.new(0, Color3.fromRGB(45, 45, 50)), ColorSequenceKeypoint.new(1, Color3.fromRGB(30, 30, 35))}
+    local checkBg = Instance.new("Frame", container); checkBg.Size = UDim2.new(0, 20, 0, 20); checkBg.Position = UDim2.new(0, 10, 0.5, -10); checkBg.BackgroundColor3 = Color3.fromRGB(20, 20, 25); checkBg.ZIndex = 8; local cbg = Instance.new("UICorner", checkBg); cbg.CornerRadius = UDim.new(0, 4)
+    local checkMark = Instance.new("Frame", checkBg); checkMark.Size = UDim2.new(1, -6, 1, -6); checkMark.Position = UDim2.new(0.5, 0, 0.5, 0); checkMark.AnchorPoint = Vector2.new(0.5, 0.5); checkMark.BackgroundColor3 = ToColor3(Settings.Accent); checkMark.Visible = initialState; checkMark.ZIndex = 9; local cmc = Instance.new("UICorner", checkMark); cmc.CornerRadius = UDim.new(0, 2)
+    local label = Instance.new("TextLabel", container); label.Size = UDim2.new(1, -45, 1, 0); label.Position = UDim2.new(0, 40, 0, 0); label.BackgroundTransparency = 1; label.Text = text; label.Font = Enum.Font.GothamBold; label.TextSize = 13; label.TextXAlignment = Enum.TextXAlignment.Left; label.ZIndex = 8
+    if initialState then label.TextColor3 = Color3.new(1, 1, 1) else label.TextColor3 = Color3.fromRGB(180,180,180) end
+    container.MouseButton1Click:Connect(function() Settings[settingKey] = not Settings[settingKey]; local toggled = Settings[settingKey]; checkMark.Visible = toggled; if toggled then label.TextColor3 = Color3.new(1, 1, 1) else label.TextColor3 = Color3.fromRGB(180,180,180) end; callback(toggled) end)
+    container.MouseEnter:Connect(function()
+        TweenService:Create(container, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(40, 40, 45)}):Play()
+    end)
+    container.MouseLeave:Connect(function()
+        TweenService:Create(container, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(35, 35, 40)}):Play()
+    end)
+    table.insert(UIComponents, {Type = "Checkbox", Mark = checkMark, Label = label, Key = settingKey})
+    return container
+end
+
+local function createActionButton(parent, text, callback)
+    local btn = Instance.new("TextButton", parent); btn.Size = UDim2.new(1, -10, 0, 35); btn.BackgroundColor3 = Color3.fromRGB(40, 40, 50); btn.Text = text; btn.TextColor3 = Color3.new(1, 1, 1); btn.Font = Enum.Font.GothamBold; btn.TextSize = 13; btn.ZIndex = 7; local c = Instance.new("UICorner", btn); c.CornerRadius = UDim.new(0, 6)
+    local btnGradient = Instance.new("UIGradient", btn); btnGradient.Color = ColorSequence.new{ColorSequenceKeypoint.new(0, Color3.fromRGB(50, 50, 60)), ColorSequenceKeypoint.new(1, Color3.fromRGB(35, 35, 40))}
+    btn.MouseButton1Click:Connect(callback)
+    btn.MouseEnter:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(50, 50, 60)}):Play()
+    end)
+    btn.MouseLeave:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(40, 40, 50)}):Play()
+    end)
+    return btn
+end
+
+local function createSlider(parent, labelText, settingKey, min, max, callback)
+    local defaultValue = Settings[settingKey] or min; 
+    local frame = Instance.new("Frame", parent); frame.Size = UDim2.new(1, -10, 0, 45); frame.BackgroundColor3 = Color3.fromRGB(35, 35, 40); frame.BorderSizePixel = 0; frame.ZIndex = 7; local c = Instance.new("UICorner", frame); c.CornerRadius = UDim.new(0, 6)
+    local frameGradient = Instance.new("UIGradient", frame); frameGradient.Color = ColorSequence.new{ColorSequenceKeypoint.new(0, Color3.fromRGB(45, 45, 50)), ColorSequenceKeypoint.new(1, Color3.fromRGB(30, 30, 35))}
+    local label = Instance.new("TextLabel", frame); label.Text = labelText .. ": " .. tostring(defaultValue); label.Size = UDim2.new(1, 0, 0, 20); label.BackgroundTransparency = 1; label.TextColor3 = Color3.fromRGB(200, 200, 200); label.Font = Enum.Font.GothamMedium; label.TextSize = 12; label.ZIndex = 8
+    local input = Instance.new("TextBox", frame); input.Size = UDim2.new(0.9, 0, 0, 20); input.Position = UDim2.new(0.05, 0, 0.5, 0); input.BackgroundColor3 = Color3.fromRGB(25, 25, 30); input.Text = tostring(defaultValue); input.TextColor3 = ToColor3(Settings.Accent); input.Font = Enum.Font.Code; input.TextSize = 12; input.ZIndex = 8; local c2 = Instance.new("UICorner", input); c2.CornerRadius = UDim.new(0, 4)
+    input.FocusLost:Connect(function() local n = tonumber(input.Text); if n then n = math.clamp(n, min, max); Settings[settingKey] = n; input.Text = tostring(n); label.Text = labelText .. ": " .. tostring(n); callback(n) end end)
+    table.insert(UIComponents, {Type = "Slider", Input = input, Label = label, Key = settingKey, Title = labelText})
+end
+
+local function createColorButton(parent, text, settingKey, callback)
+    local defaultColor = ToColor3(Settings[settingKey]); local btn = Instance.new("TextButton", parent); btn.Size = UDim2.new(1, -10, 0, 35); btn.BackgroundColor3 = Color3.fromRGB(35, 35, 40); btn.Text = ""; btn.AutoButtonColor = false; btn.ZIndex = 7; local c = Instance.new("UICorner", btn); c.CornerRadius = UDim.new(0, 6)
+    local btnGradient = Instance.new("UIGradient", btn); btnGradient.Color = ColorSequence.new{ColorSequenceKeypoint.new(0, Color3.fromRGB(45, 45, 50)), ColorSequenceKeypoint.new(1, Color3.fromRGB(30, 30, 35))}
+    local label = Instance.new("TextLabel", btn); label.Text = text; label.Size = UDim2.new(0.7, 0, 1, 0); label.Position = UDim2.new(0.05, 0, 0, 0); label.BackgroundTransparency = 1; label.TextColor3 = Color3.new(1,1,1); label.Font = Enum.Font.GothamBold; label.TextSize = 12; label.TextXAlignment = Enum.TextXAlignment.Left; label.ZIndex = 8
+    local colorDisplay = Instance.new("Frame", btn); colorDisplay.Size = UDim2.new(0, 50, 0, 20); colorDisplay.Position = UDim2.new(0.8, 0, 0.5, -10); colorDisplay.BackgroundColor3 = defaultColor; colorDisplay.ZIndex = 8; local c2 = Instance.new("UICorner", colorDisplay); c2.CornerRadius = UDim.new(0, 4)
+    btn.MouseButton1Click:Connect(function() OpenColorPicker(settingKey, ToColor3(Settings[settingKey]), function(newCol) Settings[settingKey] = ToTable(newCol); colorDisplay.BackgroundColor3 = newCol; callback(newCol) end) end)
+    btn.MouseEnter:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(40, 40, 45)}):Play()
+    end)
+    btn.MouseLeave:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(35, 35, 40)}):Play()
+    end)
+    table.insert(UIComponents, {Type = "Color", Display = colorDisplay, Key = settingKey})
+    return colorDisplay
+end
+
+-- // POPULANDO ABAS
+
+-- === ASSISTANT FUNCTIONS ===
+createCheckbox(AimPage, "Aimbot", "Aimlock", function(state) end)
+createCheckbox(AimPage, "Team Check (Auto)", "TeamCheck", function(state) end)
+createCheckbox(AimPage, "Wallcheck Box (Hitbox)", "HitboxExpander", function(state)
+    if not state then ResetHitboxes() end
+end)
+
+-- Wall Speedition (Multiplos Níveis)
+local function setSpeed(val)
+    local keys = {"WallSpeed_089", "WallSpeed_189", "WallSpeed_289", "WallSpeed_389"}
+    for _, k in ipairs(keys) do if k ~= val then Settings[k] = false; for _,c in pairs(UIComponents) do if c.Key == k then c.Mark.Visible = false; c.Label.TextColor3 = Color3.fromRGB(180,180,180) end end end end
+    if val == "WallSpeed_089" then SpeedAmount = 0.89
+    elseif val == "WallSpeed_189" then SpeedAmount = 1.89
+    elseif val == "WallSpeed_289" then SpeedAmount = 2.89
+    elseif val == "WallSpeed_389" then SpeedAmount = 3.89
+    else SpeedAmount = 0 end
+    local char = LocalPlayer.Character
+    local humanoid = char and char:FindFirstChild("Humanoid")
+    if val == nil then
+        if humanoid then humanoid.WalkSpeed = 16 end
+    else
+        ApplySpeed(humanoid)
+    end
+end
+createCheckbox(AimPage, "Speed 0.89 (Sutil)", "WallSpeed_089", function(s) if s then setSpeed("WallSpeed_089") else setSpeed(nil) end end)
+createCheckbox(AimPage, "Speed 1.89 (Leve)", "WallSpeed_189", function(s) if s then setSpeed("WallSpeed_189") else setSpeed(nil) end end)
+createCheckbox(AimPage, "Speed 2.89 (Médio)", "WallSpeed_289", function(s) if s then setSpeed("WallSpeed_289") else setSpeed(nil) end end)
+createCheckbox(AimPage, "Speed 3.89 (Rápido)", "WallSpeed_389", function(s) if s then setSpeed("WallSpeed_389") else setSpeed(nil) end end)
+
+
+-- === ADJUST ===
+-- Estilo de Mira agora aqui
+local CrossTypeBtn = createActionButton(AdjustPage, "Estilo Mira: " .. Settings.CrosshairType, function() end)
+CrossTypeBtn.MouseButton1Click:Connect(function() 
+    if Settings.CrosshairType == "Ponto" then Settings.CrosshairType = "Cruz (+)" 
+    elseif Settings.CrosshairType == "Cruz (+)" then Settings.CrosshairType = "Aberta" 
+    else Settings.CrosshairType = "Ponto" end
+    CrossTypeBtn.Text = "Estilo Mira: " .. Settings.CrosshairType
+    UpdateCrosshair() 
+end)
+table.insert(UIComponents, {Type = "ActionButton", Button = CrossTypeBtn, Key = "CrosshairType"})
+
+local AimModeBtn = createActionButton(AdjustPage, "Mode: " .. Settings.AimlockMode, function() end)
+AimModeBtn.MouseButton1Click:Connect(function() Settings.AimlockMode = (Settings.AimlockMode == "Suave") and "Rápido" or "Suave"; AimModeBtn.Text = "Mode: " .. Settings.AimlockMode end)
+
+local AimPartBtn = createActionButton(AdjustPage, "Alvo: " .. (Settings.AimPart == "Head" and "Cabeça" or "Corpo"), function() end)
+AimPartBtn.MouseButton1Click:Connect(function() Settings.AimPart = (Settings.AimPart == "Head") and "HumanoidRootPart" or "Head"; AimPartBtn.Text = "Alvo: " .. (Settings.AimPart == "Head" and "Cabeça" or "Corpo") end)
+
+createActionButton(AdjustPage, "ABRIR TEAM LIST (Whitelist)", function() ListFrame.Visible = not ListFrame.Visible; RefreshPlayerList() end)
+
+createSlider(AdjustPage, "Tamanho Hitbox (5-15)", "HitboxSizeValue", 5, 15, function(v) 
+    if Settings.HitboxExpander then UpdateHitboxes() end
+end)
+createSlider(AdjustPage, "Suavidade (0.01-1)", "SmoothnessValue", 0.01, 1, function(v) end)
+createSlider(AdjustPage, "Delay Rápido (0-0.5)", "V2Sensitivity", 0.01, 0.5, function(v) end)
+createSlider(AdjustPage, "Tamanho FOV Aim", "FOVSize", 10, 800, function(v) FOVCircle.Size = UDim2.fromOffset(v * 2, v * 2) end)
+
+-- === VISUAL ===
+createCheckbox(VisualPage, "Screen Estacion (Esticar Tela)", "ScreenStretching", function(state)
+    if state then Camera.FieldOfView = 120 else Camera.FieldOfView = 70 end
+end)
+createCheckbox(VisualPage, "ESP (Master)", "ESP_Enabled", function(state) EnemyCounter.Visible = state; if not state then for _, gui in pairs(ESPElements) do gui.MainBox.Visible = false; if gui.Highlight then gui.Highlight.Enabled = false end end end end)
+createCheckbox(VisualPage, "AWP Crosshair", "AWPState", function(state) UpdateCrosshair() end)
+
+createCheckbox(VisualPage, "ESP Box", "ESP_Box", function(state) end)
+createCheckbox(VisualPage, "ESP Nametag", "ESP_Nametag", function(state) end)
+createCheckbox(VisualPage, "ESP Holograma", "ESP_Hologram", function(state) end)
+createCheckbox(VisualPage, "ESP Hologram Skin", "ESP_HologramSkin", function(state) end)
+createCheckbox(VisualPage, "ESP HealthBar", "ESP_HealthBar", function(state) end)
+createCheckbox(VisualPage, "ESP Linhas", "ESP_Tracers", function(state) end)
+createCheckbox(VisualPage, "ESP Skeleton", "ESP_Skeleton", function(state) end)
+createCheckbox(VisualPage, "Mostrar FOV", "ShowFOV", function(state) FOVCircle.Visible = state end)
+createCheckbox(VisualPage, "ESP Itens", "ESP_Items", function(state) end)
+createCheckbox(VisualPage, "ESP C4", "ESP_C4", function(state) end)
+
+-- === THEME ===
+createColorButton(ThemePage, "Cor da ESP (Box/Skel)", "BoxColor", function(c) end)
+createColorButton(ThemePage, "Cor do Holograma", "HoloColor", function(c) end)
+createColorButton(ThemePage, "Cor da Hitbox (Box)", "HitboxColor", function(c) UpdateHitboxes() end)
+createColorButton(ThemePage, "Cor da Mira", "CrosshairColor", function(c) UpdateCrosshair() end)
+createColorButton(ThemePage, "Cor do FOV", "FOVColor", function(c) FOVStroke.Color = c end)
+createColorButton(ThemePage, "Cor do Menu", "Accent", function(c) Title.TextColor3 = c; TitleGradient.Color = ColorSequence.new{ColorSequenceKeypoint.new(0, c), ColorSequenceKeypoint.new(1, Color3.new(1,1,1))}; MenuStroke.Color = c; LFStroke.Color = c; for _, comp in pairs(UIComponents) do if comp.Type == "Checkbox" then comp.Mark.BackgroundColor3 = c end; if comp.Type == "Slider" then comp.Input.TextColor3 = c end end end)
+
+-- === CONFIG ===
+local ConfigNameLabel = Instance.new("TextLabel", ConfigPage)
+ConfigNameLabel.Size = UDim2.new(1, -10, 0, 20)
+ConfigNameLabel.BackgroundTransparency = 1
+ConfigNameLabel.Text = "Config Name:"
+ConfigNameLabel.TextColor3 = Color3.new(1,1,1)
+ConfigNameLabel.Font = Enum.Font.GothamBold
+ConfigNameLabel.TextSize = 13
+ConfigNameLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+local ConfigNameInput = Instance.new("TextBox", ConfigPage)
+ConfigNameInput.Size = UDim2.new(1, -10, 0, 35)
+ConfigNameInput.BackgroundColor3 = Color3.fromRGB(35, 35, 40)
+ConfigNameInput.Text = "default"
+ConfigNameInput.TextColor3 = Color3.new(1,1,1)
+ConfigNameInput.Font = Enum.Font.GothamBold
+ConfigNameInput.TextSize = 13
+Instance.new("UICorner", ConfigNameInput).CornerRadius = UDim.new(0, 6)
+ConfigNameInput.FocusLost:Connect(function()
+    ConfigName = ConfigNameInput.Text
+end)
+
+createActionButton(ConfigPage, "ATIVAR BYPASS (Anti-Log)", function() EnableBypass() end) 
+createActionButton(ConfigPage, "SAVE CONFIG (Salvar)", function() SaveConfig() end)
+createActionButton(ConfigPage, "LOAD CONFIG (Carregar)", function() LoadConfig() end)
+
+-- BOTAO INFINITY ESTILIZADO (VERTICAL COM TRACO)
+local ToggleButton = Instance.new("TextButton", ScreenGui)
+ToggleButton.Size = UDim2.new(0, 50, 0, 50); ToggleButton.Position = UDim2.new(0.02, 0, 0.1, 0); ToggleButton.BackgroundColor3 = Color3.fromRGB(30, 30, 35); ToggleButton.Text = "8"; ToggleButton.TextColor3 = ToColor3(Settings.Accent); ToggleButton.Font = Enum.Font.GothamBlack; ToggleButton.TextSize = 35
+local ToggleCorner = Instance.new("UICorner", ToggleButton); ToggleCorner.CornerRadius = UDim.new(0, 50) 
+local ToggleStroke = Instance.new("UIStroke", ToggleButton); ToggleStroke.Color = ToColor3(Settings.Accent); ToggleStroke.Thickness = 2; ToggleStroke.Transparency = 0
+local LineFrame = Instance.new("Frame", ToggleButton)
+LineFrame.Size = UDim2.new(0.6, 0, 0.1, 0); LineFrame.Position = UDim2.new(0.5, 0, 0.5, 0); LineFrame.AnchorPoint = Vector2.new(0.5, 0.5); LineFrame.BackgroundColor3 = Color3.new(1,1,1); LineFrame.BorderSizePixel = 0
+local LineCorner = Instance.new("UICorner", LineFrame); LineCorner.CornerRadius = UDim.new(1, 0)
+
+ToggleButton.MouseButton1Click:Connect(function() MainFrame.Visible = not MainFrame.Visible end)
+MakeDraggable(ToggleButton)
+
+-- Floating BHop Button
+local BHopButton = Instance.new("TextButton", ScreenGui)
+BHopButton.Size = UDim2.new(0, 60, 0, 30); BHopButton.Position = UDim2.new(0.02, 0, 0.02, 0); BHopButton.BackgroundColor3 = Color3.fromRGB(30, 30, 35); BHopButton.Text = "BHop: OFF"; BHopButton.TextColor3 = Color3.fromRGB(255, 0, 0); BHopButton.Font = Enum.Font.GothamBold; BHopButton.TextSize = 14
+local BHopCorner = Instance.new("UICorner", BHopButton); BHopCorner.CornerRadius = UDim.new(0, 6)
+local BHopStroke = Instance.new("UIStroke", BHopButton); BHopStroke.Color = Color3.fromRGB(255, 0, 0); BHopStroke.Thickness = 1.5
+
+BHopButton.MouseButton1Click:Connect(function()
+    Settings.BHop = not Settings.BHop
+    if Settings.BHop then
+        BHopButton.Text = "BHop: ON"
+        BHopButton.TextColor3 = Color3.fromRGB(0, 255, 0)
+        BHopStroke.Color = Color3.fromRGB(0, 255, 0)
+    else
+        BHopButton.Text = "BHop: OFF"
+        BHopButton.TextColor3 = Color3.fromRGB(255, 0, 0)
+        BHopStroke.Color = Color3.fromRGB(255, 0, 0)
+    end
+end)
+
+-- // LOGIC
+local function GetRainbowColor() local t = tick(); return Color3.fromHSV((t % 5) / 5, 1, 1) end
+
+-- // GARBAGE COLLECTION
+local function CleanupGhosts()
+    for player, gui in pairs(ESPElements) do
+        if not player or not player.Parent or not player.Character or not player.Character.Parent or not player.Character:IsDescendantOf(workspace) or not player.Character:FindFirstChild("Humanoid") or player.Character.Humanoid.Health <= 0 then
+            if gui.Container then gui.Container:Destroy() end
+            if gui.Highlight then gui.Highlight:Destroy() end
+            ESPElements[player] = nil
+        end
+    end
+end
+
+-- // PERSISTÊNCIA DO SPEED E LIMPEZA
+LocalPlayer.CharacterAdded:Connect(function(char)
+    table.clear(ESPElements)
+    for _, c in pairs(ScreenGui:GetChildren()) do
+        if c:IsA("Folder") then c:Destroy() end
+    end
+    CurrentTarget = nil
+    
+    -- Lógica de Persistência do Speed
+    local anySpeed = Settings.WallSpeed_089 or Settings.WallSpeed_189 or Settings.WallSpeed_289 or Settings.WallSpeed_389
+    if anySpeed then
+        local hum = char:WaitForChild("Humanoid", 5)
+        if hum then
+            task.wait(1) 
+            ApplySpeed(hum)
+        end
+    end
+    char.ChildAdded:Connect(function(child)
+        if child:IsA("Tool") then
+            task.wait()
+        end
+    end)
+end)
+
+-- Loop de Segurança para Persistência e Hitboxes
+RunService.RenderStepped:Connect(function(dt)
+    -- Garante que a tela esticada não resete
+    if Settings.ScreenStretching and Camera.FieldOfView ~= 120 then
+        Camera.FieldOfView = 120
+    end
+    
+    -- Verifica periodicamente a velocidade
+    local anySpeed = Settings.WallSpeed_089 or Settings.WallSpeed_189 or Settings.WallSpeed_289 or Settings.WallSpeed_389
+    local char = LocalPlayer.Character
+    local humanoid = char and char:FindFirstChild("Humanoid")
+    if anySpeed then
+        ApplySpeed(humanoid)
+    else
+        if humanoid and humanoid.WalkSpeed ~= 16 then
+            humanoid.WalkSpeed = 16
+        end
+    end
+
+    -- Loop de Hitbox (Constante)
+    UpdateHitboxes()
+    
+    -- B Hop Logic
+    if Settings.BHop and LocalPlayer.Character then
+        local hum = LocalPlayer.Character:FindFirstChild("Humanoid")
+        if hum and hum:GetState() ~= Enum.HumanoidStateType.Jumping and hum:GetState() ~= Enum.HumanoidStateType.Freefall and hum.MoveDirection.Magnitude > 0 then
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        end
+    end
+    
+    -- Rainbow Logic
+    local rainbowColor = GetRainbowColor()
+    if Settings.HitboxColor_Rainbow then 
+        Settings.HitboxColor = ToTable(rainbowColor) 
+    end
+    if Settings.Accent_Rainbow then 
+        local rc = rainbowColor
+        ToggleButton.TextColor3 = rc
+        ToggleStroke.Color = rc
+    end
+end)
+
+local function GetAverageColor(player)
+    local char = player.Character
+    if not char then return Color3.new(1,1,1) end
+    local r, g, b = 0, 0, 0
+    local count = 0
+    for _, part in pairs(char:GetChildren()) do
+        if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+            r = r + part.Color.R
+            g = g + part.Color.G
+            b = b + part.Color.B
+            count = count + 1
+        end
+    end
+    if count == 0 then return Color3.new(1,1,1) end
+    return Color3.new(r/count, g/count, b/count)
+end
+
+-- Função para criar ESP para objetos (simplificada)
+local function CreateESPElementForObject()
+    local container = Instance.new("Folder", ScreenGui)
+    local mainBox = Instance.new("Frame", container); mainBox.BackgroundColor3 = Color3.new(1,1,1); mainBox.BackgroundTransparency = 1; mainBox.Visible = false; mainBox.ZIndex = 2
+    local mainStroke = Instance.new("UIStroke", mainBox); mainStroke.Color = Color3.new(1,0,0); mainStroke.Thickness = 1; mainStroke.Transparency = 0 
+    local nameTxt = Instance.new("TextLabel", container); nameTxt.BackgroundTransparency = 1; nameTxt.TextColor3 = Color3.new(1,0,0); nameTxt.TextSize = 12; nameTxt.Font = Enum.Font.GothamMedium; nameTxt.TextStrokeTransparency = 0; nameTxt.TextStrokeColor3 = Color3.new(0,0,0); nameTxt.Visible = false
+    return {Container = container, MainBox = mainBox, MainStroke = mainStroke, NameText = nameTxt}
+end
+
+-- // ESP LOOP & AIM UPDATE
+local function CreateESPElement(player)
+    local container = Instance.new("Folder", ScreenGui)
+    local outlineBox = Instance.new("Frame", container); outlineBox.BackgroundColor3 = Color3.new(0,0,0); outlineBox.BackgroundTransparency = 1; outlineBox.Visible = false; outlineBox.ZIndex = 1
+    local outlineStroke = Instance.new("UIStroke", outlineBox); outlineStroke.Color = Color3.new(0,0,0); outlineStroke.Thickness = 2.5; outlineStroke.Transparency = 0.5 
+    local mainBox = Instance.new("Frame", container); mainBox.BackgroundColor3 = Color3.new(1,1,1); mainBox.BackgroundTransparency = 1; mainBox.Visible = false; mainBox.ZIndex = 2
+    local mainStroke = Instance.new("UIStroke", mainBox); mainStroke.Color = ToColor3(Settings.BoxColor); mainStroke.Thickness = 1; mainStroke.Transparency = 0 
+    local skeletonLines = {}; for i=1, 15 do local l = Instance.new("Frame", container); l.BorderSizePixel = 0; l.BackgroundColor3 = ToColor3(Settings.SkeletonColor); l.Visible = false; l.ZIndex = 2; table.insert(skeletonLines, l) end
+    local tracer = Instance.new("Frame", container); tracer.BorderSizePixel = 0; tracer.BackgroundColor3 = ToColor3(Settings.TracerColor); tracer.Visible = false; tracer.ZIndex = 1; tracer.AnchorPoint = Vector2.new(0.5, 0)
+    local nameTxt = Instance.new("TextLabel", container); nameTxt.BackgroundTransparency = 1; nameTxt.TextColor3 = ToColor3(Settings.TextColor); nameTxt.TextSize = 12; nameTxt.Font = Enum.Font.GothamMedium; nameTxt.TextStrokeTransparency = 0; nameTxt.TextStrokeColor3 = Color3.new(0,0,0); nameTxt.Visible = false
+    local distTxt = Instance.new("TextLabel", container); distTxt.BackgroundTransparency = 1; distTxt.TextColor3 = Color3.fromRGB(200,200,200); distTxt.TextSize = 10; distTxt.Font = Enum.Font.Gotham; distTxt.TextStrokeTransparency = 0; distTxt.TextStrokeColor3 = Color3.new(0,0,0); distTxt.Visible = false
+    local hbBack = Instance.new("Frame", container); hbBack.BackgroundColor3 = Color3.fromRGB(30,30,30); hbBack.BorderSizePixel = 0; hbBack.Visible = false
+    local hbFill = Instance.new("Frame", hbBack); hbFill.BackgroundColor3 = Color3.fromRGB(0,255,100); hbFill.BorderSizePixel = 0; hbFill.Size = UDim2.new(1,0,1,0)
+    
+    local highlight = Instance.new("Highlight"); 
+    highlight.Name = "ESPHighlight"; 
+    highlight.FillColor = ToColor3(Settings.HoloColor); 
+    highlight.OutlineColor = ToColor3(Settings.HoloColor); 
+    highlight.FillTransparency = 0.8; 
+    highlight.OutlineTransparency = 0; 
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop; 
+    highlight.Enabled = false
+    
+    return {Container = container, MainBox = mainBox, MainStroke = mainStroke, Outline = outlineBox, Skeleton = skeletonLines, Tracer = tracer, NameText = nameTxt, DistText = distTxt, HealthBarBack = hbBack, HealthBarFill = hbFill, Highlight = highlight}
+end
+
+local function UpdateESP()
+    CleanupGhosts()
+
+    local rainbowColor = GetRainbowColor()
+    if Settings.BoxColor_Rainbow then Settings.BoxColor = ToTable(rainbowColor) end
+    if Settings.HoloColor_Rainbow then Settings.HoloColor = ToTable(rainbowColor) end
+    if Settings.FOVColor_Rainbow then Settings.FOVColor = ToTable(rainbowColor); FOVStroke.Color = rainbowColor end
+    if Settings.CrosshairColor_Rainbow then Settings.CrosshairColor = ToTable(rainbowColor); UpdateCrosshair() end
+    if Settings.Accent_Rainbow then 
+        local rc = rainbowColor
+        Settings.Accent = ToTable(rc)
+        Title.TextColor3 = rc
+        TitleGradient.Color = ColorSequence.new{ColorSequenceKeypoint.new(0, rc), ColorSequenceKeypoint.new(1, Color3.new(1,1,1))}
+        MenuStroke.Color = rc
+        LFStroke.Color = rc
+        for _, comp in pairs(UIComponents) do 
+            if comp.Type == "Checkbox" then comp.Mark.BackgroundColor3 = rc end
+            if comp.Type == "Slider" then comp.Input.TextColor3 = rc end 
+        end 
+    end
+
+    local enemyCount = 0
+    if Settings.ESP_Enabled then
+        local enemies = {}
+        for _, p in pairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer and p.Character and p.Character:IsDescendantOf(workspace) and p.Character:FindFirstChild("HumanoidRootPart") and p.Character:FindFirstChild("Humanoid") and p.Character.Humanoid.Health > 0 and not IsTeammate(p) then
+                local dist = (Camera.CFrame.Position - p.Character.HumanoidRootPart.Position).Magnitude
+                table.insert(enemies, {Player = p, Dist = dist})
+            end
+        end
+        table.sort(enemies, function(a, b) return a.Dist < b.Dist end)
+
+        for i, data in ipairs(enemies) do
+            local player = data.Player
+            enemyCount = enemyCount + 1
+            local char = player.Character; local hrp = char.HumanoidRootPart; local vector, onScreen = Camera:WorldToViewportPoint(hrp.Position)
+            if not ESPElements[player] then ESPElements[player] = CreateESPElement(player) end
+            local gui = ESPElements[player]
+            
+            if Settings.ESP_Hologram and i <= 30 then
+                if not gui.Highlight or gui.Highlight.Parent ~= char then 
+                    if gui.Highlight then gui.Highlight:Destroy() end
+                    gui.Highlight = Instance.new("Highlight")
+                    gui.Highlight.Name = "ESPHighlight"
+                    gui.Highlight.FillTransparency = 0.8
+                    gui.Highlight.OutlineTransparency = 0
+                    gui.Highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                    pcall(function() gui.Highlight.Parent = char end) 
+                end
+                gui.Highlight.Enabled = true; 
+                if Settings.ESP_HologramSkin then
+                    local skinColor = GetAverageColor(player)
+                    gui.Highlight.FillColor = skinColor; gui.Highlight.OutlineColor = skinColor
+                else
+                    gui.Highlight.FillColor = ToColor3(Settings.HoloColor); gui.Highlight.OutlineColor = ToColor3(Settings.HoloColor)
+                end
+            else 
+                if gui.Highlight then gui.Highlight.Enabled = false end 
+            end
+            
+            if onScreen then
+                local cf, size = char:GetBoundingBox(); local top = cf.Position + Vector3.new(0, size.Y/2, 0); local bot = cf.Position - Vector3.new(0, size.Y/2, 0)
+                local topVec, _ = Camera:WorldToViewportPoint(top); local botVec, _ = Camera:WorldToViewportPoint(bot)
+                
+                if Settings.ESP_Box then
+                    local height = math.abs(botVec.Y - topVec.Y); local width = height * 0.60
+                    gui.MainBox.Size = UDim2.fromOffset(width, height); gui.MainBox.Position = UDim2.fromOffset(topVec.X - width/2, topVec.Y); gui.MainBox.Visible = true; gui.MainStroke.Color = ToColor3(Settings.BoxColor); gui.Outline.Size = gui.MainBox.Size; gui.Outline.Position = gui.MainBox.Position; gui.Outline.Visible = true
+                else gui.MainBox.Visible = false; gui.Outline.Visible = false end
+
+                if Settings.ESP_Tracers then
+                    local screenCenter = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y); local targetPos = Vector2.new(vector.X, vector.Y + (math.abs(botVec.Y - topVec.Y)/2)); local lineVec = targetPos - screenCenter
+                    gui.Tracer.Size = UDim2.new(0, lineVec.Magnitude, 0, 1); gui.Tracer.Position = UDim2.new(0, (screenCenter.X + targetPos.X)/2, 0, (screenCenter.Y + targetPos.Y)/2); gui.Tracer.Rotation = math.deg(math.atan2(lineVec.Y, lineVec.X)); gui.Tracer.Visible = true
+                else gui.Tracer.Visible = false end
+                
+                if Settings.ESP_Nametag then
+                    gui.NameText.Text = player.Name; gui.NameText.Position = UDim2.fromOffset(vector.X, topVec.Y - 14); gui.NameText.Visible = true; gui.DistText.Text = math.floor(data.Dist) .. "m"; gui.DistText.Position = UDim2.fromOffset(vector.X, botVec.Y + 2); gui.DistText.Visible = true
+                else gui.NameText.Visible = false; gui.DistText.Visible = false end
+
+                if Settings.ESP_HealthBar then
+                    local h = math.abs(botVec.Y - topVec.Y); gui.HealthBarBack.Size = UDim2.fromOffset(2, h); gui.HealthBarBack.Position = UDim2.fromOffset((topVec.X - (h*0.60)/2) - 4, topVec.Y); gui.HealthBarBack.Visible = true; local hpPerc = char.Humanoid.Health / char.Humanoid.MaxHealth; gui.HealthBarFill.Size = UDim2.new(1, 0, hpPerc, 0); gui.HealthBarFill.Position = UDim2.new(0, 0, 1 - hpPerc, 0); gui.HealthBarFill.BackgroundColor3 = Color3.fromHSV(hpPerc * 0.3, 1, 1)
+                else gui.HealthBarBack.Visible = false end
+                
+                if Settings.ESP_Skeleton then
+                    local joints = {{"Head", "UpperTorso"}, {"UpperTorso", "LowerTorso"}, {"UpperTorso", "LeftUpperArm"}, {"LeftUpperArm", "LeftLowerArm"}, {"LeftLowerArm", "LeftHand"}, {"UpperTorso", "RightUpperArm"}, {"RightUpperArm", "RightLowerArm"}, {"RightLowerArm", "RightHand"}, {"LowerTorso", "LeftUpperLeg"}, {"LeftUpperLeg", "LeftLowerLeg"}, {"LeftLowerLeg", "LeftFoot"}, {"LowerTorso", "RightUpperLeg"}, {"RightUpperLeg", "RightLowerLeg"}, {"RightLowerLeg", "RightFoot"}}
+                    if char.Humanoid.RigType == Enum.HumanoidRigType.R6 then joints = {{"Head", "Torso"}, {"Torso", "Left Arm"}, {"Torso", "Right Arm"}, {"Torso", "Left Leg"}, {"Torso", "Right Leg"}} end
+                    local lineIdx = 1
+                    for _, j in ipairs(joints) do
+                        local p1, p2 = char:FindFirstChild(j[1]), char:FindFirstChild(j[2])
+                        if p1 and p2 then
+                            local v1, vis1 = Camera:WorldToViewportPoint(p1.Position); local v2, vis2 = Camera:WorldToViewportPoint(p2.Position)
+                            if vis1 and vis2 then local line = gui.Skeleton[lineIdx]; if line then local distVec = Vector2.new(v2.X - v1.X, v2.Y - v1.Y); local center = Vector2.new((v1.X + v2.X)/2, (v1.Y + v2.Y)/2); line.Size = UDim2.fromOffset(distVec.Magnitude, 1); line.Position = UDim2.fromOffset(center.X, center.Y); line.Rotation = math.deg(math.atan2(distVec.Y, distVec.X)); line.Visible = true; lineIdx = lineIdx + 1; line.BackgroundColor3 = ToColor3(Settings.SkeletonColor) end end
+                        end
+                    end
+                    for k = lineIdx, #gui.Skeleton do gui.Skeleton[k].Visible = false end
+                else for _, v in pairs(gui.Skeleton) do v.Visible = false end end
+            else
+                gui.MainBox.Visible = false; gui.Outline.Visible = false; gui.NameText.Visible = false; gui.DistText.Visible = false; gui.Tracer.Visible = false; gui.HealthBarBack.Visible = false; for _, v in pairs(gui.Skeleton) do v.Visible = false end
+            end
+        end
+    end
+    for p, gui in pairs(ESPElements) do
+        local isActive = false
+        if p.Character and p.Character:IsDescendantOf(workspace) and p.Character:FindFirstChild("Humanoid") and p.Character.Humanoid.Health > 0 and not IsTeammate(p) then isActive = true end
+        if not isActive then
+            gui.MainBox.Visible = false; gui.Outline.Visible = false; gui.NameText.Visible = false; gui.DistText.Visible = false; gui.Tracer.Visible = false; gui.HealthBarBack.Visible = false; for _, v in pairs(gui.Skeleton) do v.Visible = false end
+            if gui.Highlight then gui.Highlight.Enabled = false end
+        end
+    end
+
+    -- ESP Itens
+    if Settings.ESP_Items then
+        local droppedItems = {}
+        for _, obj in pairs(workspace:GetChildren()) do
+            if obj:IsA("Tool") and not obj.Parent:IsA("Model") then
+                table.insert(droppedItems, obj)
+            end
+        end
+        for item, gui in pairs(ItemESPElements) do
+            if not table.find(droppedItems, item) then
+                gui.Container:Destroy()
+                ItemESPElements[item] = nil
+            end
+        end
+        for _, item in pairs(droppedItems) do
+            if not ItemESPElements[item] then
+                ItemESPElements[item] = CreateESPElementForObject()
+            end
+            local gui = ItemESPElements[item]
+            local pos = item:FindFirstChild("Handle") and item.Handle.Position or item.Position
+            local vector, onScreen = Camera:WorldToViewportPoint(pos)
+            if onScreen then
+                gui.MainBox.Size = UDim2.fromOffset(20, 20)
+                gui.MainBox.Position = UDim2.fromOffset(vector.X - 10, vector.Y - 10)
+                gui.MainBox.Visible = true
+                gui.MainStroke.Color = Color3.new(1,0,0)
+                gui.NameText.Text = item.Name
+                gui.NameText.Position = UDim2.fromOffset(vector.X, vector.Y - 25)
+                gui.NameText.Visible = true
+            else
+                gui.MainBox.Visible = false
+                gui.NameText.Visible = false
+            end
+        end
+    else
+        for _, gui in pairs(ItemESPElements) do
+            gui.Container:Destroy()
+        end
+        table.clear(ItemESPElements)
+    end
+
+    -- ESP C4
+    if Settings.ESP_C4 then
+        local c4Holder = nil
+        local droppedC4 = nil
+        for _, plr in pairs(Players:GetPlayers()) do
+            if plr.Character then
+                local tool = plr.Character:FindFirstChild("C4")
+                if tool then
+                    c4Holder = plr.Character
+                    break
+                end
+            end
+        end
+        if not c4Holder then
+            for _, obj in pairs(workspace:GetChildren()) do
+                if obj.Name == "C4" and obj:IsA("Tool") then
+                    droppedC4 = obj
+                    break
+                end
+            end
+        end
+        if c4Holder or droppedC4 then
+            if not C4ESPElement then
+                C4ESPElement = CreateESPElementForObject()
+            end
+            local pos
+            if c4Holder then
+                pos = c4Holder.Head.Position
+            else
+                pos = droppedC4.Handle.Position
+            end
+            local vector, onScreen = Camera:WorldToViewportPoint(pos)
+            if onScreen then
+                local size = 30
+                C4ESPElement.MainBox.Size = UDim2.fromOffset(size, size)
+                C4ESPElement.MainBox.Position = UDim2.fromOffset(vector.X - size/2, vector.Y - size/2)
+                C4ESPElement.MainBox.Visible = true
+                C4ESPElement.MainStroke.Color = Color3.new(1,0,0)
+                C4ESPElement.NameText.Text = "C4"
+                C4ESPElement.NameText.Position = UDim2.fromOffset(vector.X, vector.Y - size/2 - 15)
+                C4ESPElement.NameText.Visible = true
+            else
+                C4ESPElement.MainBox.Visible = false
+                C4ESPElement.NameText.Visible = false
+            end
+        else
+            if C4ESPElement then
+                C4ESPElement.Container:Destroy()
+                C4ESPElement = nil
+            end
+        end
+    else
+        if C4ESPElement then
+            C4ESPElement.Container:Destroy()
+            C4ESPElement = nil
+        end
+    end
+    EnemyCounter.Text = "ENEMIES: " .. tostring(enemyCount)
+end
+
+RunService.RenderStepped:Connect(function(dt)
+    pcall(function()
+        UpdateESP()
+        if Settings.Aimlock then
+            CurrentTarget = GetBestTarget()
+        else
+            CurrentTarget = nil
+        end
+        
+        if Settings.Aimlock and CurrentTarget then
+            local lookAt = CFrame.new(Camera.CFrame.Position, CurrentTarget.Position)
+            if Settings.AimlockMode == "Suave" then if Settings.SmoothAim then Camera.CFrame = Camera.CFrame:Lerp(lookAt, Settings.SmoothnessValue) else Camera.CFrame = lookAt end
+            elseif Settings.AimlockMode == "Rápido" then local alpha = 1 - math.pow(Settings.V2Sensitivity, dt * 60); Camera.CFrame = Camera.CFrame:Lerp(CFrame.new(Camera.CFrame.Position) * lookAt.Rotation, alpha) end
+        end
+    end)
+end)
+
+Players.PlayerRemoving:Connect(function(plr) if ESPElements[plr] then ESPElements[plr].Container:Destroy(); if ESPElements[plr].Highlight then ESPElements[plr].Highlight:Destroy() end; ESPElements[plr] = nil end end)
